@@ -32,6 +32,11 @@ from app.db.models import (
     DetectionEvent,
     ProcessingRun,
 )
+from app.services.dedup_policy import (
+    DedupConfig,
+    DedupPolicy,
+    DetectionKey,
+)
 from app.services.detection_schemas import (
     DetectionEventInput,
     DetectionEventRead,
@@ -73,18 +78,28 @@ class DuplicateEventError(DetectionStoreError):
 
 
 class DetectionStoreService:
-    def __init__(self, session: Session) -> None:
+    def __init__(
+        self,
+        session: Session,
+        dedup: Optional[DedupPolicy] = None,
+    ) -> None:
         self.session = session
+        # Si no se pasa política, se usa una con los valores por defecto. Para
+        # desactivar la deduplicación: DedupPolicy(DedupConfig(enabled=False)).
+        self.dedup = dedup if dedup is not None else DedupPolicy()
 
     # ── Guardar ──────────────────────────────────────────────────────────────
 
     def save_event(self, data: DetectionEventInput) -> DetectionEventRead:
         """
-        Guarda un evento con sus detecciones.
+        Guarda un evento con sus detecciones, aplicando la política de
+        deduplicación (J06) a cada detección.
 
-        Valida el evento contra el modelo aprobado, resuelve la cámara desde la
-        corrida (para no confiar en un camera_id enviado por fuera) y rechaza un
-        segundo evento para el mismo frame de la misma corrida.
+        Las detecciones que son duplicados recientes de otra ya registrada (misma
+        cámara, misma clase/etiqueta y caja solapada dentro de la ventana) se
+        omiten; las distintas se guardan. El evento se guarda siempre, aunque
+        todas sus detecciones resulten duplicadas: eso deja constancia de que el
+        frame se procesó, que es distinto de no haberlo procesado.
 
         Raises:
             DetectionValidationError: el evento o una detección es inválido.
@@ -108,6 +123,17 @@ class DetectionStoreService:
                 f"Ya hay un evento para el frame {clean.frame_seq} de la corrida."
             )
 
+        # Política de deduplicación: se queda solo con las detecciones nuevas
+        ts = clean.captured_at.timestamp()
+        unicas = []
+        for d in clean.detections:
+            key = DetectionKey(
+                camera_id=run.camera_id, class_id=d.class_id, label=d.label,
+                box=(d.x1, d.y1, d.x2, d.y2),
+            )
+            if not self.dedup.is_duplicate(key, ts):
+                unicas.append(d)
+
         event = DetectionEvent(
             run_id=clean.run_id,
             camera_id=run.camera_id,  # la cámara se toma de la corrida, no del input
@@ -117,7 +143,7 @@ class DetectionStoreService:
             frame_width=clean.frame_width,
             frame_height=clean.frame_height,
             roi=clean.roi,
-            detections=[d.to_model() for d in clean.detections],
+            detections=[d.to_model() for d in unicas],
         )
         self.session.add(event)
         self.session.flush()
