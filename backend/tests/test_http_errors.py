@@ -23,9 +23,19 @@ from app.api.http_errors import (
 from app.services.image_service import ImageInputError
 from app.services.inference_service import InferenceError, InferenceRequestError, InferenceService
 from app.services.model_registry import ModelRegistry, ModelRegistryError
+from app.services.roi_contract import ROI_NOT_ORDERED, ROIValidationError
 
 RUTA_INTERNA = "C:\\Users\\servidor\\.cache\\torch\\hub\\checkpoints\\modelo.pth"
 DETALLE_CUDA = f"CUDA error: out of memory (libcudart 12.1) cargando {RUTA_INTERNA}"
+
+
+# ------------------------------------------------------------------ contrato de ROI
+
+def test_roi_invalida_responde_400_con_codigo_estable():
+    exc = ROIValidationError(ROI_NOT_ORDERED, "La ROI debe cumplir x1 < x2 y y1 < y2.")
+    http = to_http_error(exc)
+    assert http.status_code == 400
+    assert http.detail == {"error": ROI_NOT_ORDERED, "message": str(exc), "field": "roi"}
 
 
 # ------------------------------------------------------------------ BUG-09: 400

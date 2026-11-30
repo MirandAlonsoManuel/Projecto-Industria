@@ -59,7 +59,7 @@ Los bloques `frames`, `recoveries` y `errors` se reportan dos veces: `session` (
 
 ## Credenciales y datos sensibles
 
-Las cámaras IP suelen llevar credenciales en la URL, por ejemplo `rtsp://admin:clave@10.0.0.5/stream` o `rtsp://10.0.0.5/stream?token=abc`. El gestor necesita esa URL para abrir la cámara, pero nada de lo que sale de él debe contenerla.
+Las cámaras IP suelen llevar credenciales en la URL, por ejemplo `rtsp://USUARIO:CLAVE@10.0.0.5/stream` o `rtsp://10.0.0.5/stream?token=abc`. El gestor necesita esa URL para abrir la cámara, pero nada de lo que sale de él debe contenerla.
 
 `app/services/redaction.py` ofrece dos funciones:
 
@@ -95,7 +95,7 @@ Con el servidor en marcha (`uvicorn app.main:app --port 8000 --workers 1`), en P
 2. Conecta `ws://localhost:8000/ws/stream?camera_id=0` y repite la consulta: `connected` es 1, `captured` y `sent` avanzan.
 3. Abre un segundo WebSocket: se rechaza con `CAMERA_BUSY`, `rejections_total` sube a 1 y `connected` sigue en 1.
 4. Desconecta y consulta: los contadores de `session` vuelven a cero, pero `since_start` conserva lo capturado.
-5. Credenciales: con el servidor en marcha, conecta `ws://localhost:8000/ws/stream?camera_id=rtsp://admin:clave@10.0.0.5/stream`. La cámara no existe, así que la conexión se rechaza con `CAMERA_UNAVAILABLE` (puede tardar varios segundos mientras OpenCV intenta conectar); revisa que el mensaje, las métricas, el estado y la consola del servidor muestren `rtsp://***@10.0.0.5/stream`.
+5. Credenciales: con el servidor en marcha, conecta `ws://localhost:8000/ws/stream?camera_id=rtsp://USUARIO:CLAVE@10.0.0.5/stream`. La cámara no existe, así que la conexión se rechaza con `CAMERA_UNAVAILABLE` (puede tardar varios segundos mientras OpenCV intenta conectar); revisa que el mensaje, las métricas, el estado y la consola del servidor muestren `rtsp://***@10.0.0.5/stream`.
 
 ## Limitaciones conocidas
 

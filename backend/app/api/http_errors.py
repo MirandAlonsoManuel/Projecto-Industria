@@ -21,6 +21,7 @@ from fastapi import HTTPException
 from app.services.image_service import ImageInputError
 from app.services.inference_service import InferenceError, InferenceRequestError
 from app.services.model_registry import ModelRegistryError
+from app.services.roi_contract import ROIValidationError
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -32,6 +33,12 @@ INTERNAL_ERROR_DETAIL = "Error interno del servidor."
 
 
 def to_http_error(exc: Exception) -> HTTPException:
+    # Contrato de ROI: 400 con un código estable que el cliente puede ramificar.
+    if isinstance(exc, ROIValidationError):
+        return HTTPException(
+            status_code=400,
+            detail={"error": exc.code, "message": str(exc), "field": "roi"},
+        )
     # Errores atribuibles a lo que envió el cliente: 400 con el mensaje.
     if isinstance(exc, (ImageInputError, ModelRegistryError, InferenceRequestError)):
         return HTTPException(status_code=400, detail=str(exc))

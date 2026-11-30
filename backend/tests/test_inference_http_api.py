@@ -104,6 +104,20 @@ def test_el_limite_por_defecto_es_25_mib(monkeypatch):
     assert Settings(_env_file=None).max_upload_bytes == 25 * 1024 * 1024
 
 
+# ------------------------------------------------------------ contrato de ROI
+
+def test_roi_invertida_responde_400_con_codigo_estable(client, monkeypatch):
+    monkeypatch.setattr(inference_router, "inference_service", ServicioConModelos())
+    response = client.post(
+        "/inference/localization",
+        params={"x1": 50, "y1": 10, "x2": 20, "y2": 30},
+        files={"image": ("a.png", png(60, 60), "image/png")},
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"]["error"] == "ROI_NOT_ORDERED"
+    assert response.json()["detail"]["field"] == "roi"
+
+
 # ------------------------------------------------------------------ BUG-09
 
 def test_anomaly_con_imagenes_de_distinto_tamano_responde_400(client, monkeypatch):

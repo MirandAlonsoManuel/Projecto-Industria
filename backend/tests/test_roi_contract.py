@@ -2,13 +2,15 @@
 Pruebas del contrato de ROI con coordenadas absolutas — BACKEND.
 
 Cubren el contrato en tres niveles: el validador puro, el endpoint REST (error
-400 estructurado) y el WebSocket (error estructurado sin cerrar la conexión).
+400 estructurado) y el WebSocket (la ROI inválida no cierra la conexión: el video
+sigue y cada mensaje informa `detections_status`).
 
 Criterios cubiertos:
   - Solo valores numéricos finitos.
   - x1 < x2, y1 < y2 y área positiva.
   - La ROI se limita o rechaza de forma controlada al exceder el frame.
-  - Una ROI inválida genera un error estructurado sin cerrar el WebSocket.
+  - Una ROI inválida no cierra el WebSocket: el video sigue sin detecciones y
+    `detections_status` lo indica.
   - La ausencia de ROI representa el frame completo.
   - Pruebas de valores válidos, límites, coordenadas invertidas y área nula.
 
@@ -37,6 +39,7 @@ from app.services.roi_contract import (
     validate_roi,
 )
 from app.services.roi_resolver import resolve_roi_absolute
+from tests.stream_fakes import Stream, cameras, manager, wait_until  # noqa: F401
 
 FRAME_W, FRAME_H = 640, 480
 
@@ -259,105 +262,77 @@ def test_rest_no_finito_lo_rechaza_fastapi_o_el_contrato(client):
     assert r.status_code == 422   # error de validación de tipo de FastAPI
 
 
-# ── WebSocket: error estructurado SIN cerrar la conexión ─────────────────────
+# ── WebSocket: la ROI inválida NO cierra la conexión ─────────────────────────
+#
+# El stream de inferencia envía cada frame con `detections` y `detections_status`.
+# Una ROI inválida (ROIValidationError) no mata el stream: ese frame viaja sin
+# detecciones y con estado "roi_out_of_frame"; al corregirse la ROI, las
+# detecciones vuelven en el siguiente frame. (Antes el aviso era un mensaje JSON
+# aparte; ahora la información va en cada mensaje de video, ver
+# docs/ws_inference_stream_contract.md.)
 
-def test_ws_roi_invalida_no_cierra_la_conexion():
+DETECCION = {
+    "class_id": 0, "class_name": "pieza", "confidence": 0.9,
+    "bbox": {"x1": 0, "y1": 0, "x2": 5, "y2": 5},
+}
+
+
+def _estados(stream):
+    return [meta["detections_status"] for meta, _ in stream.ws.frames]
+
+
+async def test_ws_roi_invalida_no_cierra_la_conexion(manager):
     """
-    El punto crítico del contrato: un ROI inválido en el stream de inferencia
-    avisa con un mensaje estructurado y el video SIGUE, sin cerrar el socket.
+    El punto crítico del contrato: una ROI inválida en el stream de inferencia
+    no cierra el socket; el video SIGUE y cada frame informa por qué no hay
+    detecciones.
     """
-    import asyncio
-    import contextlib
-
-    from app.services.frame_slot import FrameSlot
-    from app.services.roi_contract import ROIValidationError
-    from app.services.stream_runner import _inference_loop, _Detections
-
-    class FakeWS:
-        def __init__(self):
-            self.mensajes = []
-            self.cerrado = False
-
-        async def send_json(self, data):
-            self.mensajes.append(data)
-
-        async def close(self, code=1000):
-            self.cerrado = True
 
     def infer_con_roi_mala(frame):
-        raise ROIValidationError("ROI_NOT_ORDERED", "x1 >= x2")
+        raise ROIValidationError(ROI_NOT_ORDERED, "x1 >= x2")
 
-    async def escenario():
-        ws = FakeWS()
-        slot = FrameSlot()
-        dets = _Detections()
-        tarea = asyncio.create_task(_inference_loop(ws, slot, infer_con_roi_mala, 1, dets))
-        # Publicar unos frames: la inferencia fallará, pero el bucle no debe morir
-        for i in range(3):
-            slot.publish(np.zeros((8, 8, 3), dtype=np.uint8), float(i))
-            await asyncio.sleep(0.02)
-        viva = not tarea.done()
-        tarea.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await tarea
-        return ws, viva, dets
+    stream = Stream(manager, infer=infer_con_roi_mala, every_n=1)
+    frames = await stream.frames(4)
 
-    ws, viva, dets = asyncio.run(escenario())
+    assert not stream.task.done()               # el stream sigue vivo
+    assert stream.ws.closed_code is None        # NO se cerró el socket
+    for meta, _ in frames:
+        assert meta["detections_status"] == "roi_out_of_frame"
+        assert meta["detections"] == []         # sin detecciones mientras la ROI es inválida
+    seqs = [meta["seq"] for meta, _ in frames]
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)   # el video avanza
 
-    assert viva is True                 # el bucle de inferencia sigue vivo
-    assert ws.cerrado is False          # NO se cerró el socket
-    assert len(ws.mensajes) == 1        # se avisó una vez (no una por frame)
-    assert ws.mensajes[0]["error"] == "ROI_NOT_ORDERED"
-    assert ws.mensajes[0]["connected"] is True
-    assert dets.items == []             # sin detecciones mientras la ROI es inválida
+    await stream.disconnect()
+    await manager.shutdown()
 
 
-def test_ws_roi_vuelve_a_avisar_tras_recuperarse():
-    """Si la ROI se arregla y vuelve a fallar, se avisa de nuevo (no se silencia para siempre)."""
-    import asyncio
-    import contextlib
-
-    from app.services.frame_slot import FrameSlot
-    from app.services.roi_contract import ROIValidationError
-    from app.services.stream_runner import _inference_loop, _Detections
-
-    estado = {"fallar": True, "llamadas": 0}
-
-    class FakeWS:
-        def __init__(self):
-            self.mensajes = []
-            self.cerrado = False
-
-        async def send_json(self, data):
-            self.mensajes.append(data)
-
-        async def close(self, code=1000):
-            self.cerrado = True
+async def test_ws_roi_se_recupera_y_vuelve_a_fallar_sin_cerrar(manager):
+    """Si la ROI se arregla hay detecciones; si vuelve a fallar, se informa de nuevo."""
+    estado = {"fallar": True}
 
     def infer(frame):
-        estado["llamadas"] += 1
         if estado["fallar"]:
-            raise ROIValidationError("ROI_NOT_ORDERED", "x1 >= x2")
-        return [{"class_id": 0}]
+            raise ROIValidationError(ROI_NOT_ORDERED, "x1 >= x2")
+        return [dict(DETECCION)]
 
-    async def escenario():
-        ws = FakeWS()
-        slot = FrameSlot()
-        dets = _Detections()
-        tarea = asyncio.create_task(_inference_loop(ws, slot, infer, 1, dets))
-        slot.publish(np.zeros((8, 8, 3), dtype=np.uint8), 0.0)   # falla → avisa
-        await asyncio.sleep(0.02)
-        estado["fallar"] = False
-        slot.publish(np.zeros((8, 8, 3), dtype=np.uint8), 1.0)   # ok
-        await asyncio.sleep(0.02)
-        estado["fallar"] = True
-        slot.publish(np.zeros((8, 8, 3), dtype=np.uint8), 2.0)   # vuelve a fallar → avisa otra vez
-        await asyncio.sleep(0.02)
-        tarea.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await tarea
-        return ws
+    stream = Stream(manager, infer=infer, every_n=1)
 
-    ws = asyncio.run(escenario())
-    assert ws.cerrado is False
-    assert len(ws.mensajes) == 2   # avisó dos veces: una por cada racha de fallo
+    await wait_until(lambda: "roi_out_of_frame" in _estados(stream))
+    estado["fallar"] = False
+    await wait_until(lambda: "ok" in _estados(stream))
+    estado["fallar"] = True
+    await wait_until(
+        lambda: "ok" in _estados(stream)
+        and "roi_out_of_frame" in _estados(stream)[_estados(stream).index("ok"):]
+    )
+
+    assert stream.ws.closed_code is None
+    assert not stream.task.done()
+    for meta, _ in stream.ws.frames:
+        if meta["detections_status"] == "ok":
+            assert meta["detections"] and meta["detections"][0]["class_name"] == "pieza"
+        else:
+            assert meta["detections"] == []
+
+    await stream.disconnect()
+    await manager.shutdown()
