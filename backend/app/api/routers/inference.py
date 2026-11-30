@@ -11,26 +11,16 @@ from app.schemas.inference import (
     OCRResponse,
 )
 from app.services.camera_session_manager import camera_session_manager
-from app.services.image_service import ImageInputError, decode_image, resolve_roi_request, roi_points
+from app.services.detections import normalize_detections
+from app.services.image_service import ImageInputError, decode_image, resolve_roi_request
 from app.services.inference_lifecycle import inference_lifecycle
 from app.services.inference_service import inference_service
-from app.services.detections import normalize_detections
 from app.services.model_status import with_engine_status
+from app.services.roi_resolver import resolve_roi_absolute, roi_points_from_xywh
 from app.services.stream_control import RoiOutOfFrame, StreamControl
 from app.services.stream_runner import INFERENCE_TIMEOUT_S, serve_camera_stream
 
 router = APIRouter(tags=["inference"])
-
-
-def _roi_query(
-    frame,
-    roi: str | None,
-    x1: int | None,
-    y1: int | None,
-    x2: int | None,
-    y2: int | None,
-):
-    return resolve_roi_request(frame, roi, x1, y1, x2, y2)
 
 
 @router.get("/models", response_model=list[ModelInfo])
@@ -45,15 +35,15 @@ async def localization(
     model_id: str | None = Query(default=None),
     conf: float = Query(default=0.25, ge=0.0, le=1.0),
     iou: float = Query(default=0.45, ge=0.0, le=1.0),
-    roi: str | None = Query(default=None),
-    x1: int | None = Query(default=None),
-    y1: int | None = Query(default=None),
-    x2: int | None = Query(default=None),
-    y2: int | None = Query(default=None),
+    x1: float | None = Query(default=None, description="Coordenada absoluta izquierda de la ROI."),
+    y1: float | None = Query(default=None, description="Coordenada absoluta superior de la ROI."),
+    x2: float | None = Query(default=None, description="Coordenada absoluta derecha de la ROI."),
+    y2: float | None = Query(default=None, description="Coordenada absoluta inferior de la ROI."),
+    clamp: bool = Query(default=False, description="Si la ROI excede el frame, limitarla al borde en vez de rechazarla."),
 ) -> dict:
     try:
         frame = decode_image(await image.read())
-        cropped, roi_value, offset = _roi_query(frame, roi, x1, y1, x2, y2)
+        cropped, roi_value, offset = resolve_roi_absolute(frame, x1, y1, x2, y2, clamp=clamp)
         selected, detections = inference_service.localize(cropped, model_id, conf, iou, offset)
         height, width = frame.shape[:2]
         return {
@@ -61,7 +51,7 @@ async def localization(
             "image_width": width,
             "image_height": height,
             "roi": roi_value,
-            "roi_points": roi_points(roi_value),
+            "roi_points": roi_points_from_xywh(roi_value),
             "detections": detections,
         }
     except Exception as exc:
@@ -73,20 +63,20 @@ async def classification(
     image: UploadFile = File(...),
     model_id: str | None = Query(default=None),
     top_k: int = Query(default=5, ge=1, le=20),
-    roi: str | None = Query(default=None),
-    x1: int | None = Query(default=None),
-    y1: int | None = Query(default=None),
-    x2: int | None = Query(default=None),
-    y2: int | None = Query(default=None),
+    x1: float | None = Query(default=None, description="Coordenada absoluta izquierda de la ROI."),
+    y1: float | None = Query(default=None, description="Coordenada absoluta superior de la ROI."),
+    x2: float | None = Query(default=None, description="Coordenada absoluta derecha de la ROI."),
+    y2: float | None = Query(default=None, description="Coordenada absoluta inferior de la ROI."),
+    clamp: bool = Query(default=False, description="Si la ROI excede el frame, limitarla al borde en vez de rechazarla."),
 ) -> dict:
     try:
         frame = decode_image(await image.read())
-        cropped, roi_value, _ = _roi_query(frame, roi, x1, y1, x2, y2)
+        cropped, roi_value, _ = resolve_roi_absolute(frame, x1, y1, x2, y2, clamp=clamp)
         selected, predictions = inference_service.classify(cropped, model_id, top_k)
         return {
             "model_id": selected,
             "roi": roi_value,
-            "roi_points": roi_points(roi_value),
+            "roi_points": roi_points_from_xywh(roi_value),
             "predictions": predictions,
         }
     except Exception as exc:
@@ -97,20 +87,20 @@ async def classification(
 async def ocr(
     image: UploadFile = File(...),
     model_id: str | None = Query(default=None),
-    roi: str | None = Query(default=None),
-    x1: int | None = Query(default=None),
-    y1: int | None = Query(default=None),
-    x2: int | None = Query(default=None),
-    y2: int | None = Query(default=None),
+    x1: float | None = Query(default=None, description="Coordenada absoluta izquierda de la ROI."),
+    y1: float | None = Query(default=None, description="Coordenada absoluta superior de la ROI."),
+    x2: float | None = Query(default=None, description="Coordenada absoluta derecha de la ROI."),
+    y2: float | None = Query(default=None, description="Coordenada absoluta inferior de la ROI."),
+    clamp: bool = Query(default=False, description="Si la ROI excede el frame, limitarla al borde en vez de rechazarla."),
 ) -> dict:
     try:
         frame = decode_image(await image.read())
-        cropped, roi_value, offset = _roi_query(frame, roi, x1, y1, x2, y2)
+        cropped, roi_value, offset = resolve_roi_absolute(frame, x1, y1, x2, y2, clamp=clamp)
         selected, results = inference_service.ocr(cropped, model_id, offset)
         return {
             "model_id": selected,
             "roi": roi_value,
-            "roi_points": roi_points(roi_value),
+            "roi_points": roi_points_from_xywh(roi_value),
             "results": results,
         }
     except Exception as exc:
@@ -123,17 +113,17 @@ async def anomaly(
     reference_image: UploadFile = File(...),
     model_id: str | None = Query(default=None),
     difference_threshold: int | None = Query(default=None, ge=0, le=255),
-    roi: str | None = Query(default=None),
-    x1: int | None = Query(default=None),
-    y1: int | None = Query(default=None),
-    x2: int | None = Query(default=None),
-    y2: int | None = Query(default=None),
+    x1: float | None = Query(default=None, description="Coordenada absoluta izquierda de la ROI."),
+    y1: float | None = Query(default=None, description="Coordenada absoluta superior de la ROI."),
+    x2: float | None = Query(default=None, description="Coordenada absoluta derecha de la ROI."),
+    y2: float | None = Query(default=None, description="Coordenada absoluta inferior de la ROI."),
+    clamp: bool = Query(default=False, description="Si la ROI excede el frame, limitarla al borde en vez de rechazarla."),
 ) -> dict:
     try:
         frame = decode_image(await image.read())
         reference = decode_image(await reference_image.read())
-        cropped, roi_value, offset = _roi_query(frame, roi, x1, y1, x2, y2)
-        reference_cropped, _, _ = _roi_query(reference, roi, x1, y1, x2, y2)
+        cropped, roi_value, offset = resolve_roi_absolute(frame, x1, y1, x2, y2, clamp=clamp)
+        reference_cropped, _, _ = resolve_roi_absolute(reference, x1, y1, x2, y2, clamp=clamp)
         selected, score, regions = inference_service.anomaly_reference(
             cropped,
             reference_cropped,
@@ -144,7 +134,7 @@ async def anomaly(
         return {
             "model_id": selected,
             "roi": roi_value,
-            "roi_points": roi_points(roi_value),
+            "roi_points": roi_points_from_xywh(roi_value),
             "anomaly_score": score,
             "regions": regions,
         }
